@@ -1,0 +1,8 @@
+/freebuff-sites-build/
+node_modules/
+dist/
+.wrangler/
+*.tsbuildinfo
+/*.png
+.env
+.env.*
