@@ -70,8 +70,15 @@ function loadStore(): Stored {
     if (!raw) return fallback;
     const data = JSON.parse(raw) as Partial<Stored>;
     if (!Array.isArray(data.items) || data.items.length === 0) return fallback;
+    // Older saves hold the image paths from before the app moved to a subpath.
+    // Take the current path for every product that ships with the app.
+    const current = new Map(products.map((p) => [p.id, p]));
+    const items = data.items.map((p) => {
+      const fresh = current.get(p.id);
+      return fresh && p.image !== fresh.image ? { ...p, image: fresh.image } : p;
+    });
     return {
-      items: data.items,
+      items,
       liked: data.liked ?? {},
       saved: data.saved ?? {},
       cart: Array.isArray(data.cart) ? data.cart : [],

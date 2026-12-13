@@ -61,7 +61,7 @@ export const Music = (p: P) => (
 
 export const Reels = (p: P) => (
   <Svg {...p}>
-    <rect x="2.5" y="3" width="19" height="18" rx="4" />
+    <rect x="2.5" y="3" width="19" height="18" rx="4" fill="none" />
     <path d="M2.5 8.5h19M8 3l3 5.5M15 3l3 5.5" />
     <path d="m10.5 12.5 5 3-5 3z" />
   </Svg>
