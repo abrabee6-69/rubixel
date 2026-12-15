@@ -3159,6 +3159,36 @@ img {
   white-space: nowrap;
 }
 
+.advertise-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 34px;
+  padding: 0 13px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 184, 77, 0.45);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.2px;
+  white-space: nowrap;
+  flex: 0 0 auto;
+  margin-top: 4px;
+  transition: background 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.advertise-btn svg {
+  color: #ffb84d;
+}
+
+.advertise-btn:hover,
+.advertise-btn:focus-visible {
+  background: rgba(255, 184, 77, 0.14);
+  border-color: rgba(255, 184, 77, 0.8);
+  box-shadow: 0 0 0 3px rgba(255, 184, 77, 0.14);
+}
+
 .ad-plan small {
   font-size: 9.5px;
   color: inherit;

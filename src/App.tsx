@@ -1173,7 +1173,8 @@ function Market(props: {
           <p>Ads and products from people who build.</p>
         </div>
         <div className="market-actions">
-          <button className="soft-btn sm" onClick={props.onAdvertise}>
+          <button className="advertise-btn" onClick={props.onAdvertise}>
+            <I.Star size={13} />
             Advertise
           </button>
           <button className="post-btn" onClick={props.onPost}>
