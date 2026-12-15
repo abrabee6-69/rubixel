@@ -22,8 +22,9 @@ Cloudflare Worker that also holds a small API.
 The Freebuff site runs the Worker and the API. The GitHub Pages copy serves
 the same page and calls the Worker API at `https://rubixel-fihcuc.freebuff.site`
 (`VITE_API_BASE` in the workflow). The Worker allows that page origin with
-CORS headers. Sign in with Freebuff is off for now, so both hosts run as a
-guest. Guest data is kept per browser (`X-Device`).
+CORS headers. Both hosts share one account: the Worker stores all signed-in
+data under `user:<sub>`, which is the same on both hosts. Guest data is kept
+per browser (`X-Device`).
 
 The image paths are relative, so one build works on both hosts. Do not add a
 `sed` rewrite of the built files.
@@ -67,6 +68,13 @@ site to work around it.
 | `/api/ads/checkout` | POST | Start a Stripe Checkout for a promotion, brand ad or plan |
 | `/api/ads/confirm` | GET | Check a paid session when the buyer returns |
 | `/api/ads/webhook` | POST | Stripe webhook that turns a paid ad on |
+| `/api/session` | POST | Swap a one-time sign-in code for an app session token (Pages copy) |
+| `/api/session` | GET | Who the app session token belongs to (Pages copy) |
+| `/api/session/signout` | POST | End the app session token (Pages copy) |
+
+`GET /auth/pages/link` is not an `/api` route. It runs after Freebuff sign-in
+on the Worker origin and sends the browser back to the GitHub Pages app with a
+one-time code.
 
 ## Money model
 
@@ -111,9 +119,37 @@ account (for example Stripe Connect).
 
 ## Sign-in
 
-Sign in with Freebuff is off on the new site. When it is turned on, the
-site adds `FREEBUFF_CLIENT_ID`, `FREEBUFF_ISSUER` and `APP_ORIGIN`. Without
-them the Worker serves everyone as a guest, so local dev and GitHub Pages
-still run. The routes are `/auth/freebuff/{signin,callback,signout,session}`.
-The GitHub Pages copy calls the API on another origin, so sign-in needs the
-same host as the page (use the Freebuff site for sign-in).
+Sign in with Freebuff is on for the new site (`fb9d4f49-cd29-4d2f-8e5b-58f098adeed7`).
+The deploy adds `FREEBUFF_CLIENT_ID`, `FREEBUFF_ISSUER` and `APP_ORIGIN`.
+Without them the Worker serves everyone as a guest, so local dev still runs.
+The auth routes are `/auth/freebuff/{signin,callback,signout,session}`.
+
+- **On the Freebuff site:** the Freebuff session cookie is first-party, so
+  `/auth/freebuff/session` works as usual.
+- **On GitHub Pages:** the page is on another origin, so the browser does not
+  send the Freebuff cookie there. The Sign in link starts at
+  `/auth/freebuff/signin?returnTo=/auth/pages/link?target=...`. After sign-in,
+  `/auth/pages/link` makes a one-time code (2 minutes, single use) and sends
+  the browser to the Pages app as `?auth_code=...`. The app swaps the code at
+  `POST /api/session` for an app session token and keeps it in local storage
+  (`rubixel.session`). Every API call sends it as `Authorization: Bearer`.
+  Tokens are stored hashed in the `app_sessions` table and last 30 days.
+  Sign out deletes the token on the server. The Freebuff cookie stays on the
+  Worker origin only, so sign out on Pages ends the Rubixel session.
+- **Guest mode:** with no sign-in, data stays under `device:<id>` from the
+  `X-Device` header. The first sign-in moves that browser's guest rows to the
+  account (`claimGuestData`).
+- Signed-in writes must come from the Worker origin or the Pages origin.
+
+## Legal pages
+
+Three real HTML files live in `public/`: `/privacy/`, `/terms/` and
+`/seller-rules/` (with shared styles in `public/legal.css`). They are not app
+routes, so a pasted link opens them directly on both hosts:
+
+- https://abrabee6-69.github.io/rubixel/privacy
+- https://abrabee6-69.github.io/rubixel/terms
+- https://abrabee6-69.github.io/rubixel/seller-rules
+
+The Profile screen and the sign-in card link to all three. The contact email
+is a placeholder (`[support email to be added]`) until the owner provides one.

@@ -3397,3 +3397,22 @@ img {
   opacity: 0.55;
   cursor: default;
 }
+
+/* Legal page links, shown on Profile and the sign-in card. */
+.legal-line {
+  margin: 14px 0 0;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.6;
+  text-align: center;
+}
+
+.legal-line a {
+  color: #d6cdf8;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.legal-line a:hover {
+  color: #fff;
+}

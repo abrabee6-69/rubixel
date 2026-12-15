@@ -16,7 +16,19 @@ import { Splash } from "./Splash";
 import { buildHash, parseHash, shareUrl, type Tab } from "./router";
 import { shareLink } from "./share";
 import { useOverlayA11y } from "./a11y";
-import { api, type ActiveAd, type BrandAd, type CheckoutInput, type MineAds, type SyncedState } from "./api";
+import {
+  api,
+  clearSessionToken,
+  isCrossOriginApi,
+  sessionToken,
+  setSessionToken,
+  signInHref,
+  type ActiveAd,
+  type BrandAd,
+  type CheckoutInput,
+  type MineAds,
+  type SyncedState,
+} from "./api";
 import {
   COMMISSION_RATE,
   brandPlans,
@@ -195,6 +207,7 @@ export default function App() {
   const applyingRoute = useRef(false);
   const pushTimer = useRef<number | null>(null);
   const [serverOn, setServerOn] = useState(false);
+  const [authTick, setAuthTick] = useState(0);
   const [promotions, setPromotions] = useState<ActiveAd[]>([]);
   const [brandAds, setBrandAds] = useState<BrandAd[]>([]);
   const [mine, setMine] = useState<MineAds>({ promotions: [], brands: [], plan: null, payments: false });
@@ -278,6 +291,13 @@ export default function App() {
     void api.event("tab", tab);
   }, [tab]);
 
+  // Signing in or out on this page asks the app to read the account data again.
+  useEffect(() => {
+    const bump = () => setAuthTick((n) => n + 1);
+    window.addEventListener("rubixel:auth", bump);
+    return () => window.removeEventListener("rubixel:auth", bump);
+  }, []);
+
   // Read the account data when the server has it, then send changes up.
   useEffect(() => {
     let alive = true;
@@ -317,7 +337,7 @@ export default function App() {
     return () => {
       alive = false;
     };
-  }, []);
+  }, [authTick]);
 
   async function refreshAds() {
     const [res, own] = await Promise.all([api.listAds(), api.myAds()]);
@@ -386,7 +406,7 @@ export default function App() {
 
   useEffect(() => {
     void refreshAds();
-  }, [tab]);
+  }, [tab, authTick]);
 
   async function startCheckout(input: CheckoutInput): Promise<string | null> {
     const res = await api.startCheckout(input);
@@ -1530,18 +1550,80 @@ function Profile(props: {
           ))}
         </div>
       )}
+      <LegalLinks note="Legal pages:" />
       <div className="page-pad" />
     </div>
+  );
+}
+
+/** Links to the three legal pages. They are real files, not app routes. */
+function LegalLinks(props: { note?: string }) {
+  const base = import.meta.env.BASE_URL;
+  return (
+    <p className="legal-line">
+      {props.note ? `${props.note} ` : ""}
+      <a href={`${base}privacy/`}>Privacy Policy</a>
+      <span aria-hidden="true"> · </span>
+      <a href={`${base}terms/`}>Terms of Use</a>
+      <span aria-hidden="true"> · </span>
+      <a href={`${base}seller-rules/`}>Seller Rules</a>
+    </p>
   );
 }
 
 function AccountCard() {
   const [state, setState] = useState<"loading" | "off" | "in" | "out">("loading");
   const [label, setLabel] = useState("");
+  const crossOrigin = isCrossOriginApi();
 
   useEffect(() => {
     let alive = true;
     void (async () => {
+      if (crossOrigin) {
+        // GitHub Pages copy: the sign-in code comes back in the address bar.
+        const params = new URLSearchParams(window.location.search);
+        const code = params.get("auth_code");
+        if (code) {
+          params.delete("auth_code");
+          const rest = params.toString();
+          window.history.replaceState(
+            null,
+            "",
+            `${window.location.pathname}${rest ? `?${rest}` : ""}${window.location.hash}`
+          );
+          const res = await api.exchangeCode(code);
+          if (!alive) return;
+          if (res.ok) {
+            setSessionToken(res.data.token);
+            setLabel(res.data.user.name || res.data.user.email || "Signed in");
+            setState("in");
+          } else {
+            setState("out");
+          }
+          return;
+        }
+        if (!sessionToken()) {
+          if (alive) setState("out");
+          return;
+        }
+        const res = await api.session();
+        if (!alive) return;
+        if (res.ok) {
+          if (res.data.user) {
+            setLabel(res.data.user.name || res.data.user.email || "Signed in");
+            setState("in");
+          } else {
+            clearSessionToken();
+            setState("out");
+          }
+        } else if (res.status === 401) {
+          clearSessionToken();
+          setState("out");
+        } else {
+          setState("off");
+        }
+        return;
+      }
       try {
         const response = await fetch("/auth/freebuff/session", { credentials: "same-origin" });
         if (!response.ok) {
@@ -1563,36 +1645,54 @@ function AccountCard() {
     return () => {
       alive = false;
     };
-  }, []);
+  }, [crossOrigin]);
+
+  async function handleSignOut() {
+    await api.signOut();
+    clearSessionToken();
+    setLabel("");
+    setState("out");
+    // Reload so the signed-in shop and orders leave this page.
+    window.location.assign(`${window.location.pathname}#/profile`);
+  }
 
   if (state === "loading" || state === "off") return null;
 
   return (
-    <div className="account-card">
-      {state === "in" ? (
-        <>
-          <div>
-            <b>{label}</b>
-            <small>Saved items and orders follow this account.</small>
-          </div>
-          <form method="post" action="/auth/freebuff/signout">
-            <button type="submit" className="soft-btn sm">
-              Sign out
-            </button>
-          </form>
-        </>
-      ) : (
-        <>
-          <div>
-            <b>Keep your data</b>
-            <small>Sign in to use your saved items and orders on any device.</small>
-          </div>
-          <a className="primary-btn sm" href="/auth/freebuff/signin?returnTo=%2F%23%2Fprofile">
-            Sign in
-          </a>
-        </>
-      )}
-    </div>
+    <>
+      <div className="account-card">
+        {state === "in" ? (
+          <>
+            <div>
+              <b>{label}</b>
+              <small>Saved items, orders, shop and plan follow this account.</small>
+            </div>
+            {crossOrigin ? (
+              <button type="button" className="soft-btn sm" onClick={() => void handleSignOut()}>
+                Sign out
+              </button>
+            ) : (
+              <form method="post" action="/auth/freebuff/signout">
+                <button type="submit" className="soft-btn sm">
+                  Sign out
+                </button>
+              </form>
+            )}
+          </>
+        ) : (
+          <>
+            <div>
+              <b>Keep your data</b>
+              <small>Sign in with Freebuff to use your saved items, shop and orders on any device.</small>
+            </div>
+            <a className="primary-btn sm" href={signInHref("/#/profile")}>
+              Sign in
+            </a>
+          </>
+        )}
+      </div>
+      {state === "out" && <LegalLinks note="By signing in, you agree to the" />}
+    </>
   );
 }
 

@@ -3,7 +3,7 @@ import { products, type Product } from "./data";
 import { COMMISSION_RATE, findBrandPlan, findPromotionPlan, findSellerPlan } from "./ads";
 
 /* Minimal Cloudflare binding types, so the app needs no extra packages. */
-type D1Run = { results?: unknown[] };
+type D1Run = { results?: unknown[]; meta?: { changes?: number } };
 type D1Statement = {
   bind: (...values: unknown[]) => D1Statement;
   first: <T = unknown>() => Promise<T | null>;
@@ -55,12 +55,50 @@ function deviceOf(request: Request): string | null {
 
 type Owner = { key: string; device: string | null; signedIn: boolean };
 
+function bearerToken(request: Request): string | null {
+  const value = request.headers.get("Authorization") ?? "";
+  const match = value.match(/^Bearer (bs_[A-Za-z0-9_-]{20,120})$/);
+  return match ? match[1] : null;
+}
+
+function randomToken(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(32));
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function sha256Hex(value: string): Promise<string> {
+  const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)));
+  return Array.from(bytes)
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+type AppSessionRow = { owner: string; name: string | null; email: string | null };
+
+/** Looks up the app session token that the GitHub Pages copy sends. */
+async function bearerRow(request: Request, env: Env): Promise<AppSessionRow | null> {
+  const token = bearerToken(request);
+  const db = env.DB;
+  if (!token || !db) return null;
+  const hash = await sha256Hex(token);
+  const row = await db
+    .prepare("SELECT owner, name, email FROM app_sessions WHERE token_hash = ? AND expires_at > ?")
+    .bind(hash, Date.now())
+    .first<AppSessionRow>();
+  return row ?? null;
+}
+
 /**
  * Signed-in visitors own their data by account. Everyone else owns it
  * by this browser, so the app still works without sign-in.
  */
-async function ownerOf(request: Request, auth: FreebuffAuth | null): Promise<Owner> {
+async function ownerOf(request: Request, env: Env, auth: FreebuffAuth | null): Promise<Owner> {
   const device = deviceOf(request);
+  // GitHub Pages sends an app session token, because its origin has no Freebuff cookie.
+  const appRow = await bearerRow(request, env).catch(() => null);
+  if (appRow?.owner) return { key: appRow.owner, device, signedIn: true };
   if (auth) {
     try {
       const user = await auth.getUser(request);
@@ -259,6 +297,31 @@ function prepare(env: Env): Promise<void> {
       await db.prepare(`CREATE INDEX IF NOT EXISTS purchases_kind ON purchases (kind, status, expires_at)`).run();
       await db.prepare(`CREATE INDEX IF NOT EXISTS purchases_device ON purchases (device, created_at DESC)`).run();
       await db.prepare(`CREATE INDEX IF NOT EXISTS purchases_sub ON purchases (sub_ref)`).run();
+      // One-time codes and app sessions for the GitHub Pages copy.
+      await db
+        .prepare(
+          `CREATE TABLE IF NOT EXISTS login_codes (
+             code_hash TEXT PRIMARY KEY,
+             owner TEXT NOT NULL,
+             name TEXT,
+             email TEXT,
+             created_at INTEGER NOT NULL,
+             expires_at INTEGER NOT NULL
+           )`
+        )
+        .run();
+      await db
+        .prepare(
+          `CREATE TABLE IF NOT EXISTS app_sessions (
+             token_hash TEXT PRIMARY KEY,
+             owner TEXT NOT NULL,
+             name TEXT,
+             email TEXT,
+             created_at INTEGER NOT NULL,
+             expires_at INTEGER NOT NULL
+           )`
+        )
+        .run();
     })().catch((error) => {
       migrated = null;
       throw error;
@@ -373,6 +436,52 @@ async function handleApi(request: Request, env: Env, url: URL, auth: FreebuffAut
   }
   if (!ready) return json({ error: "storage_unavailable" }, 503);
 
+  // One-time code from /auth/pages/link turns into an app session token.
+  if (path === "/api/session" && method === "POST") {
+    const body = await readJson<{ code?: unknown }>(request);
+    const code = typeof body?.code === "string" ? body.code : "";
+    if (!/^[A-Za-z0-9_-]{20,120}$/.test(code)) return json({ error: "bad_code" }, 400);
+    const now = Date.now();
+    const hash = await sha256Hex(code);
+    const row = await env.DB.prepare(
+      "SELECT owner, name, email FROM login_codes WHERE code_hash = ? AND expires_at > ?"
+    )
+      .bind(hash, now)
+      .first<AppSessionRow>();
+    if (!row) return json({ error: "bad_code" }, 400);
+    const used = await env.DB.prepare("DELETE FROM login_codes WHERE code_hash = ?").bind(hash).run();
+    if ((used.meta?.changes ?? 0) !== 1) return json({ error: "bad_code" }, 400);
+    const token = `bs_${randomToken()}`;
+    const tokenHash = await sha256Hex(token);
+    await env.DB.prepare("DELETE FROM app_sessions WHERE expires_at <= ?").bind(now).run();
+    await env.DB.prepare("DELETE FROM login_codes WHERE expires_at <= ?").bind(now).run();
+    await env.DB.prepare(
+      "INSERT INTO app_sessions (token_hash, owner, name, email, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)"
+    )
+      .bind(tokenHash, row.owner, row.name, row.email, now, now + 30 * DAY_MS)
+      .run();
+    return json(
+      { token, user: { name: row.name ?? undefined, email: row.email ?? undefined } },
+      201
+    );
+  }
+
+  if (path === "/api/session" && method === "GET") {
+    const row = await bearerRow(request, env);
+    if (!row) return json({ error: "not_signed_in" }, 401);
+    return json({ user: { name: row.name ?? undefined, email: row.email ?? undefined } });
+  }
+
+  if (path === "/api/session/signout" && method === "POST") {
+    const token = bearerToken(request);
+    if (token) {
+      await env.DB.prepare("DELETE FROM app_sessions WHERE token_hash = ?")
+        .bind(await sha256Hex(token))
+        .run();
+    }
+    return noContent();
+  }
+
   if (path === "/api/events" && method === "POST") {
     const body = await readJson<{ name?: unknown; detail?: unknown }>(request);
     const name = typeof body?.name === "string" ? body.name.trim().slice(0, 48) : "";
@@ -470,12 +579,14 @@ async function handleApi(request: Request, env: Env, url: URL, auth: FreebuffAut
     return json({ products: list });
   }
 
-  const owner = await ownerOf(request, auth);
+  const owner = await ownerOf(request, env, auth);
   if (!owner.key) return json({ error: "missing_device" }, 400);
 
   // Signed-in writes must come from the site itself.
   if (owner.signedIn && env.APP_ORIGIN && method !== "GET") {
-    if (!isSameOriginRequest(request, env.APP_ORIGIN)) return json({ error: "bad_origin" }, 403);
+    const sameSite =
+      isSameOriginRequest(request, env.APP_ORIGIN) || isSameOriginRequest(request, PAGE_ORIGIN);
+    if (!sameSite) return json({ error: "bad_origin" }, 403);
   }
 
   if (path === "/api/state" && method === "GET") {
@@ -804,6 +915,52 @@ async function handleApi(request: Request, env: Env, url: URL, auth: FreebuffAut
 
 // The GitHub Pages copy of the page calls this Worker from another origin.
 const PAGE_ORIGIN = "https://abrabee6-69.github.io";
+const PAGE_APP_URL = "https://abrabee6-69.github.io/rubixel/";
+
+/**
+ * The GitHub Pages copy has no Freebuff cookie, because the cookie is for this
+ * origin only. After Freebuff sign-in here, make a one-time code and send the
+ * browser back to the Pages app. The app swaps the code for its own session
+ * token. Keys stay `user:<sub>`, so both copies share one account.
+ */
+async function handlePagesLink(request: Request, env: Env, url: URL, auth: FreebuffAuth | null): Promise<Response> {
+  const asked = url.searchParams.get("target") ?? PAGE_APP_URL;
+  const target = asked.startsWith(PAGE_APP_URL) ? asked : PAGE_APP_URL;
+  const send = (location: string) =>
+    new Response(null, { status: 303, headers: { Location: location, "Cache-Control": "private, no-store" } });
+  let user = null;
+  if (auth) {
+    try {
+      user = await auth.getUser(request);
+    } catch {
+      user = null;
+    }
+  }
+  if (!user) {
+    // Not signed in yet: run the normal Freebuff sign-in, then come back here.
+    const back = `/auth/pages/link?target=${encodeURIComponent(target)}`;
+    return send(`/auth/freebuff/signin?returnTo=${encodeURIComponent(back)}`);
+  }
+  if (!env.DB) return send(`${target}#/profile`);
+  await prepare(env);
+  const now = Date.now();
+  const code = randomToken();
+  const hash = await sha256Hex(code);
+  await env.DB.prepare("DELETE FROM login_codes WHERE expires_at <= ?").bind(now).run();
+  await env.DB.prepare(
+    "INSERT INTO login_codes (code_hash, owner, name, email, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)"
+  )
+    .bind(
+      hash,
+      `user:${user.sub}`,
+      typeof user.name === "string" ? user.name.slice(0, 200) : null,
+      typeof user.email === "string" ? user.email.slice(0, 320) : null,
+      now,
+      now + 2 * 60 * 1000
+    )
+    .run();
+  return send(`${target}?auth_code=${encodeURIComponent(code)}#/profile`);
+}
 
 function corsOrigin(request: Request, env: Env): string | null {
   const origin = request.headers.get("Origin");
@@ -835,7 +992,7 @@ async function handle(request: Request, env: Env, auth: FreebuffAuth | null): Pr
     if (request.method.toUpperCase() === "OPTIONS") {
       const headers: Record<string, string> = {
         "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type, X-Device",
+        "Access-Control-Allow-Headers": "Content-Type, X-Device, Authorization",
         "Access-Control-Max-Age": "86400",
       };
       const origin = corsOrigin(request, env);
@@ -849,6 +1006,17 @@ async function handle(request: Request, env: Env, auth: FreebuffAuth | null): Pr
       return withCors(request, env, await handleApi(request, env, url, auth));
     } catch {
       return withCors(request, env, json({ error: "server_error" }, 500));
+    }
+  }
+
+  if (url.pathname === "/auth/pages/link") {
+    try {
+      return await handlePagesLink(request, env, url, auth);
+    } catch {
+      return new Response(null, {
+        status: 303,
+        headers: { Location: `${PAGE_APP_URL}#/profile`, "Cache-Control": "private, no-store" },
+      });
     }
   }
 

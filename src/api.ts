@@ -4,6 +4,51 @@ const DEVICE_KEY = "rubixel.device";
 const TIMEOUT_MS = 5000;
 // Set at build time when the API lives on another host (GitHub Pages).
 const API_BASE = String(import.meta.env.VITE_API_BASE ?? "").replace(/\/+$/, "");
+const SESSION_KEY = "rubixel.session";
+
+/** True when the page and the API are on different origins (GitHub Pages). */
+export function isCrossOriginApi(): boolean {
+  return API_BASE !== "";
+}
+
+/** The app session token for the GitHub Pages copy. Never a Freebuff token. */
+export function sessionToken(): string {
+  try {
+    return localStorage.getItem(SESSION_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function tellApp(): void {
+  window.dispatchEvent(new Event("rubixel:auth"));
+}
+
+export function setSessionToken(token: string): void {
+  try {
+    localStorage.setItem(SESSION_KEY, token);
+  } catch {
+    // Without storage the session lasts for this page only.
+  }
+  tellApp();
+}
+
+export function clearSessionToken(): void {
+  try {
+    localStorage.removeItem(SESSION_KEY);
+  } catch {
+    // Nothing to clear.
+  }
+  tellApp();
+}
+
+/** Where the sign-in link goes. On GitHub Pages it starts on the Worker and comes back. */
+export function signInHref(returnPath: string): string {
+  if (!API_BASE) return `/auth/freebuff/signin?returnTo=${encodeURIComponent(returnPath)}`;
+  const target = `${window.location.origin}${import.meta.env.BASE_URL}`;
+  const back = `/auth/pages/link?target=${encodeURIComponent(target)}`;
+  return `${API_BASE}/auth/freebuff/signin?returnTo=${encodeURIComponent(back)}`;
+}
 
 export type ApiResult<T> = { ok: true; data: T } | { ok: false; status: number };
 
@@ -78,6 +123,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<ApiResu
       headers: {
         Accept: "application/json",
         "X-Device": deviceId(),
+        ...(sessionToken() ? { Authorization: `Bearer ${sessionToken()}` } : {}),
         ...(init.body ? { "Content-Type": "application/json" } : {}),
         ...(init.headers ?? {}),
       },
@@ -116,4 +162,12 @@ export const api = {
     request<{ url: string; purchaseId: string }>("/api/ads/checkout", { method: "POST", body: body(input) }),
   confirmAd: (sessionId: string) =>
     request<{ status: string; kind?: string }>(`/api/ads/confirm?session_id=${encodeURIComponent(sessionId)}`),
+  session: () =>
+    request<{ user: { name?: string; email?: string } | null }>("/api/session"),
+  exchangeCode: (code: string) =>
+    request<{ token: string; user: { name?: string; email?: string } }>("/api/session", {
+      method: "POST",
+      body: body({ code }),
+    }),
+  signOut: () => request<null>("/api/session/signout", { method: "POST" }),
 };

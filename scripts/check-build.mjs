@@ -29,6 +29,14 @@ for (const match of html.matchAll(/(?:src|href)="([^"]*\/assets\/[^"]+)"/g)) {
 
 if (!/Rubixel/.test(html)) problems.push("index.html has no title");
 
+// The legal pages are real files, so they open from a pasted link.
+for (const page of ["privacy", "terms", "seller-rules"]) {
+  const file = resolve(dist, page, "index.html");
+  if (!existsSync(file)) problems.push(`legal page not in dist: ${page}/index.html`);
+  else if (!/Rubixel/.test(readFileSync(file, "utf8"))) problems.push(`legal page has no title: ${page}`);
+}
+if (!existsSync(resolve(dist, "legal.css"))) problems.push("legal.css is missing");
+
 if (problems.length > 0) {
   console.error("Build check failed:");
   for (const problem of problems) console.error(`- ${problem}`);
