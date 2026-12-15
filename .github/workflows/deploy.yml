@@ -29,12 +29,13 @@ jobs:
         run: npm ci
 
       - name: Build
+        env:
+          # The money model (fees, plans, ads) needs the Worker API.
+          VITE_API_BASE: https://rubixel-fihcuc.freebuff.site
         run: npm run build -- --base=/rubixel/
 
-      # The app refers to its public images with absolute paths. Move them
-      # under the Pages subpath so they load at /rubixel/.
-      - name: Set image paths for the Pages subpath
-        run: sed -i -E 's#"/(reel|product)-([a-z]+)\.jpg"#"/rubixel/\1-\2.jpg"#g' dist/assets/*.js
+      - name: Check the build
+        run: npm run check:build
 
       - uses: actions/configure-pages@v5
 

@@ -13,13 +13,27 @@ import {
 import * as I from "./icons";
 import { LogoMark } from "./Logo";
 import { Splash } from "./Splash";
+import { buildHash, parseHash, shareUrl, type Tab } from "./router";
+import { shareLink } from "./share";
+import { useOverlayA11y } from "./a11y";
+import { api, type ActiveAd, type BrandAd, type CheckoutInput, type MineAds, type SyncedState } from "./api";
+import {
+  COMMISSION_RATE,
+  brandPlans,
+  feeOn,
+  findBrandPlan,
+  findPromotionPlan,
+  findSellerPlan,
+  promotionPlans,
+  sellerPlans,
+  type SellerPlan,
+} from "./ads";
 
-type Tab = "reels" | "market" | "live" | "profile";
 type Msg = { name: string; text: string };
 type HeartBit = { id: number; left: number };
 type CartLine = { id: string; qty: number };
 type OrderLine = { id: string; name: string; price: number; qty: number };
-type Order = { id: string; at: number; lines: OrderLine[]; total: number };
+type Order = { id: string; at: number; lines: OrderLine[]; total: number; fee?: number; payout?: number };
 type PostInput = { name: string; price: number; category: Category; image?: string };
 type ActivityItem = { id: string; text: string; time: string };
 type Stored = {
@@ -29,6 +43,9 @@ type Stored = {
   cart: CartLine[];
   orders: Order[];
   views: Record<string, number>;
+  following: Record<string, boolean>;
+  reminders: Record<string, boolean>;
+  shopTagline: string;
 };
 
 const categories: ("All" | Category)[] = ["All", ...productCategories];
@@ -64,6 +81,9 @@ function loadStore(): Stored {
     cart: [],
     orders: [],
     views: {},
+    following: {},
+    reminders: {},
+    shopTagline: "",
   };
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -84,6 +104,9 @@ function loadStore(): Stored {
       cart: Array.isArray(data.cart) ? data.cart : [],
       orders: Array.isArray(data.orders) ? data.orders : [],
       views: data.views ?? {},
+      following: data.following ?? {},
+      reminders: data.reminders ?? {},
+      shopTagline: typeof data.shopTagline === "string" ? data.shopTagline : "",
     };
   } catch {
     return fallback;
@@ -143,12 +166,14 @@ export default function App() {
   const [reelDir, setReelDir] = useState<"up" | "down">("up");
   const [liked, setLiked] = useState<Record<string, boolean>>(initial.liked);
   const [saved, setSaved] = useState<Record<string, boolean>>(initial.saved);
-  const [following, setFollowing] = useState<Record<string, boolean>>({});
+  const [following, setFollowing] = useState<Record<string, boolean>>(initial.following);
   const [product, setProduct] = useState<Product | null>(null);
   const [commentsFor, setCommentsFor] = useState<Reel | null>(null);
   const [live, setLive] = useState<LiveSession | null>(null);
-  const [reminders, setReminders] = useState<Record<string, boolean>>({});
+  const [reminders, setReminders] = useState<Record<string, boolean>>(initial.reminders);
   const [toast, setToast] = useState<string | null>(null);
+  const [brandOpen, setBrandOpen] = useState(false);
+  const [plansOpen, setPlansOpen] = useState(false);
   const toastTimer = useRef<number | null>(null);
   const mainRef = useRef<HTMLElement | null>(null);
 
@@ -160,8 +185,261 @@ export default function App() {
     cartOpen ||
     searchOpen ||
     activityOpen ||
-    posting
+    posting ||
+    brandOpen ||
+    plansOpen
   );
+
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const applyingRoute = useRef(false);
+  const pushTimer = useRef<number | null>(null);
+  const [serverOn, setServerOn] = useState(false);
+  const [promotions, setPromotions] = useState<ActiveAd[]>([]);
+  const [brandAds, setBrandAds] = useState<BrandAd[]>([]);
+  const [mine, setMine] = useState<MineAds>({ promotions: [], brands: [], plan: null, payments: false });
+  const [paymentsOn, setPaymentsOn] = useState(false);
+  const [shopTagline, setShopTagline] = useState(initial.shopTagline ?? "");
+
+  useOverlayA11y(overlayOpen, () => {
+    if (posting) {
+      setPosting(false);
+      setEditing(null);
+    } else if (brandOpen) setBrandOpen(false);
+    else if (plansOpen) setPlansOpen(false);
+    else if (activityOpen) setActivityOpen(false);
+    else if (searchOpen) setSearchOpen(false);
+    else if (cartOpen) setCartOpen(false);
+    else if (shopOpen) setShopOpen(false);
+    else if (live) setLive(null);
+    else if (commentsFor) setCommentsFor(null);
+    else if (product) setProduct(null);
+  });
+
+  // The address bar keeps the tab and the open item, so links can be shared.
+  useEffect(() => {
+    function apply() {
+      const route = parseHash(window.location.hash);
+      applyingRoute.current = true;
+      setTab(route.tab);
+      if (route.reelId) {
+        const index = reels.findIndex((r) => r.id === route.reelId);
+        if (index >= 0) setReelIndex(index);
+      }
+      setProduct((route.productId && itemsRef.current.find((p) => p.id === route.productId)) || null);
+      setLive((route.liveId && liveSessions.find((s) => s.id === route.liveId)) || null);
+      setCommentsFor(null);
+      setShopOpen(false);
+      setCartOpen(false);
+      setSearchOpen(false);
+      setActivityOpen(false);
+      setPosting(false);
+    }
+    if (!window.location.hash) {
+      window.history.replaceState(null, "", buildHash({ tab: "reels" }));
+    }
+    apply();
+    window.addEventListener("hashchange", apply);
+    return () => window.removeEventListener("hashchange", apply);
+  }, []);
+
+  useEffect(() => {
+    if (applyingRoute.current) {
+      applyingRoute.current = false;
+      return;
+    }
+    const next = buildHash({
+      tab,
+      productId: product?.id,
+      liveId: live?.id,
+      reelId: tab === "reels" && reels[reelIndex] ? reels[reelIndex].id : undefined,
+    });
+    if (window.location.hash === next) return;
+    // Opening an item adds a history step, so Back closes it.
+    if (product || live) window.history.pushState(null, "", next);
+    else window.history.replaceState(null, "", next);
+  }, [tab, product, live, reelIndex]);
+
+  useEffect(() => {
+    document.title = product
+      ? `${product.name} · Rubixel`
+      : live
+        ? `${live.title} · Rubixel`
+        : tab === "market"
+          ? "Market · Rubixel"
+          : tab === "live"
+            ? "Live classes · Rubixel"
+            : tab === "profile"
+              ? "Your profile · Rubixel"
+              : "Rubixel — Watch, shop, learn";
+  }, [tab, product, live]);
+
+  useEffect(() => {
+    void api.event("tab", tab);
+  }, [tab]);
+
+  // Read the account data when the server has it, then send changes up.
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      const health = await api.health();
+      if (!alive || !health.ok || !health.data.storage) return;
+      const remote = await api.getState();
+      if (!alive) return;
+      let fresh = false;
+      try {
+        fresh = !localStorage.getItem(STORAGE_KEY);
+      } catch {
+        fresh = true;
+      }
+      if (remote.ok && remote.data.state && fresh) applyRemote(remote.data.state);
+
+      const remoteOrders = await api.listOrders();
+      if (!alive) return;
+      if (remoteOrders.ok) {
+        setOrders((local) => {
+          const known = new Set(local.map((o) => o.id));
+          const extra = remoteOrders.data.orders.filter((o) => !known.has(o.id));
+          return [...local, ...extra].sort((a, b) => b.at - a.at);
+        });
+      }
+
+      const remoteProducts = await api.listProducts();
+      if (!alive) return;
+      if (remoteProducts.ok && remoteProducts.data.products.length > 0) {
+        setItems((local) => {
+          const known = new Set(local.map((p) => p.id));
+          return [...local, ...remoteProducts.data.products.filter((p) => !known.has(p.id))];
+        });
+      }
+      if (alive) setServerOn(true);
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  async function refreshAds() {
+    const [res, own] = await Promise.all([api.listAds(), api.myAds()]);
+    if (res.ok) {
+      setPromotions(res.data.promotions);
+      setBrandAds(res.data.brands);
+      setPaymentsOn(res.data.payments);
+    }
+    if (own.ok) {
+      setMine(own.data);
+      setPaymentsOn(own.data.payments);
+    }
+  }
+
+  // Stripe sends the buyer back here with the result in the query string.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const result = params.get("ad");
+    if (!result) return;
+    const sessionId = params.get("session_id") ?? "";
+    params.delete("ad");
+    params.delete("session_id");
+    const rest = params.toString();
+    // Clean the address bar so a reload does not repeat the check.
+    window.history.replaceState(
+      null,
+      "",
+      `${window.location.pathname}${rest ? `?${rest}` : ""}${window.location.hash}`
+    );
+    if (result === "cancel") {
+      notify("Payment cancelled. Your ad is not active.");
+      return;
+    }
+    if (result !== "paid") return;
+    if (!sessionId) {
+      setTab("profile");
+      void refreshAds();
+      return;
+    }
+    void (async () => {
+      const res = await api.confirmAd(sessionId);
+      await refreshAds();
+      const kind = res.ok ? res.data.kind : undefined;
+      if (res.ok && res.data.status === "active") {
+        if (kind === "brand") {
+          setTab("market");
+          notify("Payment received. Your brand ad is live in Market.");
+        } else if (kind === "plan") {
+          setTab("profile");
+          notify("Payment received. Your seller plan is on.");
+        } else {
+          setTab("profile");
+          setShopOpen(true);
+          notify("Payment received. Your promotion is live in Market.");
+        }
+        addActivity("Payment received for a paid placement");
+      } else if (res.ok) {
+        notify("Payment received. It turns on in a moment.");
+      } else if (res.status === 503) {
+        notify("Payment is not connected yet.");
+      } else {
+        notify("Could not check the payment. Try again in a moment.");
+      }
+    })();
+  }, []);
+
+  useEffect(() => {
+    void refreshAds();
+  }, [tab]);
+
+  async function startCheckout(input: CheckoutInput): Promise<string | null> {
+    const res = await api.startCheckout(input);
+    if (res.ok) {
+      window.location.assign(res.data.url);
+      return null;
+    }
+    if (res.status === 503) return "Payment is not connected yet. Add Stripe keys to turn on paid placements.";
+    if (res.status === 409) return "This item is already active on your account.";
+    if (res.status === 404) return "Post this product on the server first. Then try again.";
+    if (res.status === 400) return "Check the form and try again.";
+    return "Could not start the payment. Try again.";
+  }
+
+  useEffect(() => {
+    if (!serverOn) return;
+    if (pushTimer.current) window.clearTimeout(pushTimer.current);
+    const snapshot: SyncedState = { liked, saved, cart, views, following, reminders };
+    pushTimer.current = window.setTimeout(() => {
+      void api.putState(snapshot);
+    }, 900);
+    return () => {
+      if (pushTimer.current) window.clearTimeout(pushTimer.current);
+    };
+  }, [serverOn, liked, saved, cart, views, following, reminders]);
+
+  function applyRemote(state: SyncedState) {
+    if (state.liked) setLiked(state.liked);
+    if (state.saved) setSaved(state.saved);
+    if (state.following) setFollowing(state.following);
+    if (state.reminders) setReminders(state.reminders);
+    if (state.views) setViews(state.views);
+    if (Array.isArray(state.cart)) setCart(state.cart);
+  }
+
+  async function shareScreen(kind: "reel" | "product" | "live", id: string, title: string) {
+    const url = shareUrl(
+      kind === "product"
+        ? { tab: "market", productId: id }
+        : kind === "live"
+          ? { tab: "live", liveId: id }
+          : { tab: "reels", reelId: id }
+    );
+    const result = await shareLink({ url, title, text: "On Rubixel" });
+    notify(
+      result === "failed"
+        ? "Could not share. Copy the link in the address bar."
+        : result === "copied"
+          ? "Link copied"
+          : "Shared"
+    );
+    void api.event("share", kind);
+  }
 
   function notify(message: string) {
     setToast(message);
@@ -174,13 +452,13 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const data: Stored = { items, liked, saved, cart, orders, views };
+    const data: Stored = { items, liked, saved, cart, orders, views, following, reminders, shopTagline };
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
     } catch {
       // Storage is full or blocked. The demo still works in this tab.
     }
-  }, [items, liked, saved, cart, orders, views]);
+  }, [items, liked, saved, cart, orders, views, following, reminders, shopTagline]);
 
   useEffect(() => {
     if (tab !== "reels" || overlayOpen) return;
@@ -240,6 +518,7 @@ export default function App() {
   const savedProducts = items.filter((p) => saved[p.id]);
   const likedReels = reels.filter((r) => liked[r.id]);
   const myProducts = items.filter((p) => p.handle === "@you.creator");
+  const sellerPlan = findSellerPlan(mine.plan?.plan ?? "free") ?? sellerPlans[0];
   const cartCount = cart.reduce((n, l) => n + l.qty, 0);
   const orderCount = orders.reduce(
     (n, o) => n + o.lines.reduce((s, l) => s + l.qty, 0),
@@ -249,6 +528,7 @@ export default function App() {
   function openProduct(p: Product) {
     setViews((v) => ({ ...v, [p.id]: (v[p.id] ?? 0) + 1 }));
     setProduct(p);
+    void api.event("product_open", p.id);
   }
 
   function addToCart(p: Product) {
@@ -277,7 +557,7 @@ export default function App() {
     setActivitySeen(false);
   }
 
-  function placeOrder() {
+  async function placeOrder() {
     const lines: OrderLine[] = cart
       .map((l) => {
         const p = items.find((x) => x.id === l.id);
@@ -285,17 +565,33 @@ export default function App() {
       })
       .filter((l): l is OrderLine => l !== null);
     if (lines.length === 0) return;
-    const total = lines.reduce((sum, l) => sum + l.price * l.qty, 0);
-    const order: Order = { id: `order-${Date.now()}`, at: Date.now(), lines, total };
+    const total = Math.round(lines.reduce((sum, l) => sum + l.price * l.qty, 0) * 100) / 100;
+    const sent = await api.placeOrder(cart.map((l) => ({ id: l.id, qty: l.qty })));
+    const localSplit = feeOn(total);
+    const order: Order = sent.ok
+      ? {
+          id: sent.data.order.id,
+          at: sent.data.order.at,
+          lines: sent.data.order.lines,
+          total: sent.data.order.total,
+          fee: sent.data.order.fee ?? localSplit.fee,
+          payout: sent.data.order.payout ?? localSplit.payout,
+        }
+      : { id: `order-${Date.now()}`, at: Date.now(), lines, total, fee: localSplit.fee, payout: localSplit.payout };
     setOrders((o) => [order, ...o]);
     setCart([]);
-    addActivity(`Order placed: ${lines.reduce((n, l) => n + l.qty, 0)} items · $${total.toFixed(2)}`);
-    notify("Order placed. Demo only — no money moved.");
+    addActivity(
+      `Order placed: ${lines.reduce((n, l) => n + l.qty, 0)} items · $${total.toFixed(2)} · fee $${(order.fee ?? 0).toFixed(2)}`
+    );
+    notify(sent.ok ? "Order placed and saved to your account" : "Order saved on this device");
+    void api.event("order", String(total));
   }
 
   function deleteProduct(id: string) {
     setItems((list) => list.filter((p) => p.id !== id));
     setCart((lines) => lines.filter((l) => l.id !== id));
+    void api.deleteProduct(id);
+    void refreshAds();
     notify("Product removed from your shop");
   }
 
@@ -320,6 +616,14 @@ export default function App() {
       setPosting(false);
       setShopOpen(true);
       notify("Product updated");
+      const updated = itemsRef.current.find((p) => p.id === editing.id);
+      if (updated) void api.saveProduct({ ...updated, image: input.image });
+      return;
+    }
+    if (myProducts.length >= sellerPlan.listings) {
+      setPosting(false);
+      setShopOpen(true);
+      notify(`Your ${sellerPlan.name} plan allows ${sellerPlan.listings} listings. Upgrade to add more.`);
       return;
     }
     const created: Product = {
@@ -345,6 +649,7 @@ export default function App() {
     setPosting(false);
     setTab("market");
     setProduct(created);
+    void api.saveProduct(created);
     addActivity(`Your product “${created.name}” is now in Market`);
     notify("Your product is live in Market");
   }
@@ -379,7 +684,7 @@ export default function App() {
               onSave={() => reelProduct && toggleSave(reelProduct)}
               onFollow={() => toggleFollow(reel.handle)}
               onComments={() => setCommentsFor(reel)}
-              onShare={() => notify("Link copied — share this reel")}
+              onShare={() => void shareScreen("reel", reel.id, `${reel.handle} on Rubixel`)}
               onShop={openProduct}
               onNext={() => goReel(1)}
               onPrev={() => goReel(-1)}
@@ -390,12 +695,15 @@ export default function App() {
             <Market
               items={items}
               saved={saved}
+              promotions={promotions}
+              brands={brandAds}
               onSave={toggleSave}
               onOpen={openProduct}
               onPost={() => {
                 setEditing(null);
                 setPosting(true);
               }}
+              onAdvertise={() => setBrandOpen(true)}
               onNotify={notify}
             />
           )}
@@ -418,6 +726,8 @@ export default function App() {
               onOpenProduct={openProduct}
               onOpenReel={openReelById}
               onOpenShop={() => setShopOpen(true)}
+              onOpenPlans={() => setPlansOpen(true)}
+              planName={sellerPlan.name}
               onNotify={notify}
             />
           )}
@@ -446,6 +756,12 @@ export default function App() {
             onSave={() => toggleSave(product)}
             onFollow={() => toggleFollow(product.handle)}
             onAdd={() => addToCart(product)}
+            onShare={() => void shareScreen("product", product.id, product.name)}
+            activeAd={promotions.find((a) => a.productId === product.id)}
+            discount={sellerPlan.promoDiscount}
+            verified={product.handle === "@you.creator" && sellerPlan.verifiedBadge}
+            paymentsOn={paymentsOn}
+            onPromote={(planId) => startCheckout({ kind: "promotion", productId: product.id, plan: planId })}
             onClose={() => setProduct(null)}
             onNotify={notify}
           />
@@ -477,6 +793,15 @@ export default function App() {
             saved={saved}
             views={views}
             orders={orders}
+            promotions={promotions}
+            plan={sellerPlan}
+            planExpiresAt={mine.plan?.expiresAt}
+            tagline={shopTagline}
+            onTagline={setShopTagline}
+            onPlans={() => {
+              setShopOpen(false);
+              setPlansOpen(true);
+            }}
             onClose={() => setShopOpen(false)}
             onAdd={() => {
               setShopOpen(false);
@@ -541,7 +866,29 @@ export default function App() {
           />
         )}
 
-        {toast && <div className="toast">{toast}</div>}
+        {brandOpen && (
+          <BrandAdsSheet
+            paymentsOn={paymentsOn}
+            onBuy={(brand, text, planId) => startCheckout({ kind: "brand", brand, text, plan: planId })}
+            onClose={() => setBrandOpen(false)}
+          />
+        )}
+
+        {plansOpen && (
+          <PlansSheet
+            current={sellerPlan}
+            expiresAt={mine.plan?.expiresAt}
+            paymentsOn={paymentsOn}
+            onBuy={(planId) => startCheckout({ kind: "plan", plan: planId })}
+            onClose={() => setPlansOpen(false)}
+          />
+        )}
+
+        {toast && (
+          <div className="toast" role="status" aria-live="polite">
+            {toast}
+          </div>
+        )}
       </div>
 
       {splash && <Splash onDone={() => setSplash(false)} />}
@@ -767,23 +1114,36 @@ function ReelsView(props: {
 function Market(props: {
   items: Product[];
   saved: Record<string, boolean>;
+  promotions: ActiveAd[];
+  brands: BrandAd[];
   onSave: (p: Product) => void;
   onOpen: (p: Product) => void;
   onPost: () => void;
+  onAdvertise: () => void;
   onNotify: (m: string) => void;
 }) {
   const [cat, setCat] = useState<Cat>("All");
   const [query, setQuery] = useState("");
 
+  // Paid promotions push their products to the top of the list.
+  // A higher plan shows first.
+  const promoted = new Map(props.promotions.map((ad) => [ad.productId, ad]));
+  const rank = (p: Product) => {
+    const ad = promoted.get(p.id);
+    return ad ? findPromotionPlan(ad.plan)?.price ?? 1 : 0;
+  };
   const q = query.trim().toLowerCase();
-  const list = props.items.filter(
-    (p) =>
-      (cat === "All" || p.category === cat) &&
-      (q === "" ||
-        p.name.toLowerCase().includes(q) ||
-        p.seller.toLowerCase().includes(q) ||
-        p.category.toLowerCase().includes(q))
-  );
+  const list = props.items
+    .filter(
+      (p) =>
+        (cat === "All" || p.category === cat) &&
+        (q === "" ||
+          p.name.toLowerCase().includes(q) ||
+          p.seller.toLowerCase().includes(q) ||
+          p.category.toLowerCase().includes(q))
+    )
+    .sort((a, b) => rank(b) - rank(a));
+  const paidCount = list.reduce((n, p) => n + (promoted.has(p.id) ? 1 : 0), 0);
 
   return (
     <div className="page">
@@ -792,9 +1152,14 @@ function Market(props: {
           <h1>Market</h1>
           <p>Ads and products from people who build.</p>
         </div>
-        <button className="post-btn" onClick={props.onPost}>
-          <I.Plus size={15} /> Post
-        </button>
+        <div className="market-actions">
+          <button className="soft-btn sm" onClick={props.onAdvertise}>
+            Advertise
+          </button>
+          <button className="post-btn" onClick={props.onPost}>
+            <I.Plus size={15} /> Post
+          </button>
+        </div>
       </div>
 
       <div className="search">
@@ -821,22 +1186,47 @@ function Market(props: {
       </div>
 
       {cat === "All" && q === "" && (
-        <div className="promo">
-          <div>
-            <span className="promo-tag">For sellers</span>
-            <h3>Sell where people already watch.</h3>
-            <p>Put your product in the feed, in a live class and in your shop.</p>
+        <>
+          {props.brands.length > 0 && (
+            <div className="brand-zone" aria-label="Brand ads">
+              {props.brands.map((ad) => {
+                const plan = findBrandPlan(ad.plan);
+                const shape =
+                  plan?.id === "brand-premium" ? "premium" : plan?.id === "brand-banner" ? "banner" : "sponsored";
+                return (
+                  <aside key={ad.id} className={`brand-ad ${shape}`}>
+                    <div className="brand-copy">
+                      <span className="promo-tag">{plan?.name ?? "Brand ad"}</span>
+                      <b>{ad.brand}</b>
+                      <p>{ad.text}</p>
+                    </div>
+                    <span className="brand-paid">Paid placement</span>
+                  </aside>
+                );
+              })}
+            </div>
+          )}
+          <div className="promo">
+            <div>
+              <span className="promo-tag">For sellers</span>
+              <h3>Sell where people already watch.</h3>
+              <p>Basic listing is free. Pay $2 to $10 for a featured spot at the top of Market. Brands can advertise here too.</p>
+            </div>
+            <button className="promo-btn" onClick={props.onPost}>
+              Post a product
+            </button>
           </div>
-          <button className="promo-btn" onClick={props.onPost}>
-            Post a product
-          </button>
-        </div>
+        </>
       )}
 
       <div className="market-meta">
         <span>{list.length} products</span>
-        <button onClick={() => props.onNotify("Sorted by best sellers")}>Best sellers</button>
+        <button onClick={() => props.onNotify("Paid ads show first, then best sellers")}>Best sellers</button>
       </div>
+
+      {paidCount > 0 && (
+        <p className="ad-note">Featured, Premium and Top products are paid placements. They show first in Market.</p>
+      )}
 
       {list.length === 0 ? (
         <div className="empty">
@@ -856,8 +1246,18 @@ function Market(props: {
               onKeyDown={(e) => e.key === "Enter" && props.onOpen(p)}
             >
               <div className="p-thumb" style={{ background: p.tint }}>
-                {p.image ? <img src={p.image} alt={p.name} /> : <span className="p-emoji">{p.emoji}</span>}
-                <span className={`p-badge ${p.badge === "Ad" ? "ad" : ""}`}>{p.badge}</span>
+                {p.image ? (
+                  <img src={p.image} alt={p.name} loading="lazy" decoding="async" />
+                ) : (
+                  <span className="p-emoji">{p.emoji}</span>
+                )}
+                {promoted.has(p.id) ? (
+                  <span className="p-badge ad">
+                    {findPromotionPlan(promoted.get(p.id)?.plan ?? "")?.badge ?? "Sponsored"}
+                  </span>
+                ) : (
+                  <span className={`p-badge ${p.badge === "Ad" ? "ad" : ""}`}>{p.badge}</span>
+                )}
                 <button
                   className="p-save"
                   aria-label="Save product"
@@ -912,7 +1312,7 @@ function LiveTab(props: {
       {liveNow.map((s) => (
         <div className="live-card" key={s.id}>
           <div className="live-card-media">
-            <img src={s.image} alt={s.title} />
+            <img src={s.image} alt={s.title} loading="lazy" decoding="async" />
             <div className="live-card-shade" />
             <span className="live-pill">
               <i className="dot-live" /> LIVE
@@ -950,7 +1350,7 @@ function LiveTab(props: {
       <div className="stack">
         {upcoming.map((s) => (
           <div className="up-card" key={s.id}>
-            <img src={s.image} alt="" />
+            <img src={s.image} alt="" loading="lazy" decoding="async" />
             <div className="up-body">
               <span className="up-time">{s.start}</span>
               <b>{s.title}</b>
@@ -978,7 +1378,7 @@ function LiveTab(props: {
         {replays.map((s) => (
           <button className="replay" key={s.id} onClick={() => props.onJoin(s)}>
             <span className="replay-thumb">
-              <img src={s.image} alt="" />
+              <img src={s.image} alt="" loading="lazy" decoding="async" />
               <span className="replay-play">
                 <I.Play size={26} filled />
               </span>
@@ -1005,6 +1405,8 @@ function Profile(props: {
   onOpenProduct: (p: Product) => void;
   onOpenReel: (id: string) => void;
   onOpenShop: () => void;
+  onOpenPlans: () => void;
+  planName: string;
   onNotify: (m: string) => void;
 }) {
   const [view, setView] = useState<"saved" | "liked">("saved");
@@ -1043,6 +1445,8 @@ function Profile(props: {
         </button>
       </div>
 
+      <AccountCard />
+
       <div className="shop-card">
         <div>
           <span className="promo-tag">Your shop</span>
@@ -1053,6 +1457,17 @@ function Profile(props: {
         </div>
         <button className="primary-btn sm" onClick={props.onOpenShop}>
           {props.myProductCount ? "Manage" : "Start"}
+        </button>
+      </div>
+
+      <div className="shop-card">
+        <div>
+          <span className="promo-tag">Seller plan</span>
+          <b>{props.planName}</b>
+          <small>Listings, analytics, ads and more.</small>
+        </div>
+        <button className="primary-btn sm" onClick={props.onOpenPlans}>
+          Plans
         </button>
       </div>
 
@@ -1083,7 +1498,11 @@ function Profile(props: {
                 onKeyDown={(e) => e.key === "Enter" && props.onOpenProduct(p)}
               >
                 <div className="p-thumb" style={{ background: p.tint }}>
-                  {p.image ? <img src={p.image} alt={p.name} /> : <span className="p-emoji">{p.emoji}</span>}
+                  {p.image ? (
+                  <img src={p.image} alt={p.name} loading="lazy" decoding="async" />
+                ) : (
+                  <span className="p-emoji">{p.emoji}</span>
+                )}
                 </div>
                 <div className="p-meta">
                   <div className="p-price">${p.price}</div>
@@ -1112,6 +1531,67 @@ function Profile(props: {
         </div>
       )}
       <div className="page-pad" />
+    </div>
+  );
+}
+
+function AccountCard() {
+  const [state, setState] = useState<"loading" | "off" | "in" | "out">("loading");
+  const [label, setLabel] = useState("");
+
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      try {
+        const response = await fetch("/auth/freebuff/session", { credentials: "same-origin" });
+        if (!response.ok) {
+          if (alive) setState("off");
+          return;
+        }
+        const data = (await response.json()) as { user?: { name?: string; email?: string } | null };
+        if (!alive) return;
+        if (data.user) {
+          setLabel(data.user.name || data.user.email || "Signed in");
+          setState("in");
+        } else {
+          setState("out");
+        }
+      } catch {
+        if (alive) setState("off");
+      }
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  if (state === "loading" || state === "off") return null;
+
+  return (
+    <div className="account-card">
+      {state === "in" ? (
+        <>
+          <div>
+            <b>{label}</b>
+            <small>Saved items and orders follow this account.</small>
+          </div>
+          <form method="post" action="/auth/freebuff/signout">
+            <button type="submit" className="soft-btn sm">
+              Sign out
+            </button>
+          </form>
+        </>
+      ) : (
+        <>
+          <div>
+            <b>Keep your data</b>
+            <small>Sign in to use your saved items and orders on any device.</small>
+          </div>
+          <a className="primary-btn sm" href="/auth/freebuff/signin?returnTo=%2F%23%2Fprofile">
+            Sign in
+          </a>
+        </>
+      )}
     </div>
   );
 }
@@ -1304,10 +1784,34 @@ function ProductSheet(props: {
   onSave: () => void;
   onFollow: () => void;
   onAdd: () => void;
+  onShare: () => void;
+  activeAd?: ActiveAd;
+  discount: number;
+  verified?: boolean;
+  paymentsOn: boolean;
+  onPromote: (planId: string) => Promise<string | null>;
   onClose: () => void;
   onNotify: (m: string) => void;
 }) {
   const p = props.product;
+  const [chosenId, setChosenId] = useState(promotionPlans[0].id);
+  const [adBusy, setAdBusy] = useState(false);
+  const [adMsg, setAdMsg] = useState("");
+  const chosen = promotionPlans.find((plan) => plan.id === chosenId) ?? promotionPlans[0];
+  const chosenPrice = Math.round(chosen.price * (1 - props.discount / 100) * 100) / 100;
+  const activePlan = props.activeAd ? findPromotionPlan(props.activeAd.plan) : undefined;
+
+  async function payAd() {
+    if (adBusy || !props.paymentsOn) return;
+    setAdBusy(true);
+    setAdMsg("");
+    const message = await props.onPromote(chosen.id);
+    if (message) {
+      setAdMsg(message);
+      setAdBusy(false);
+    }
+  }
+
   return (
     <div className="sheet-wrap" onClick={props.onClose}>
       <div className="sheet" onClick={(e) => e.stopPropagation()}>
@@ -1346,15 +1850,75 @@ function ProductSheet(props: {
               <b>{p.seller}</b>
               <small>{p.handle}</small>
             </div>
-            {p.handle !== "@you.creator" && (
+            {p.handle !== "@you.creator" ? (
               <button
                 className={`follow-btn ${props.following ? "on" : ""}`}
                 onClick={props.onFollow}
               >
                 {props.following ? "Following" : "Follow"}
               </button>
+            ) : (
+              props.verified && <span className="verified-pill">✓ Verified</span>
             )}
           </div>
+
+          {p.handle === "@you.creator" && (
+            <div className="ad-box">
+              <div className="ad-head">
+                <b>Promote this product</b>
+                <span className={`ad-pill ${props.activeAd ? "" : "off"}`}>
+                  {props.activeAd ? "Live" : "Basic listing"}
+                </span>
+              </div>
+              {props.activeAd ? (
+                <p className="ad-text">
+                  {activePlan?.name ?? "Paid promotion"} is live until{" "}
+                  {new Date(props.activeAd.expiresAt).toLocaleDateString()}. It shows first in Market.
+                </p>
+              ) : (
+                <>
+                  <p className="ad-text">
+                    Basic listing is free. A paid promotion puts your product first in Market for more views.
+                  </p>
+                  <div className="ad-plans" role="radiogroup" aria-label="Promotion plan">
+                    {promotionPlans.map((plan) => {
+                      const price = Math.round(plan.price * (1 - props.discount / 100) * 100) / 100;
+                      return (
+                        <button
+                          type="button"
+                          key={plan.id}
+                          role="radio"
+                          aria-checked={chosen.id === plan.id}
+                          className={`ad-plan ${chosen.id === plan.id ? "on" : ""}`}
+                          onClick={() => setChosenId(plan.id)}
+                        >
+                          <b>${price}</b>
+                          <span>{plan.short}</span>
+                          <small>{plan.days} days</small>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {props.discount > 0 && (
+                    <p className="fine">Your seller plan takes {props.discount}% off.</p>
+                  )}
+                  <button
+                    type="button"
+                    className="primary-btn ad-pay"
+                    disabled={adBusy || !props.paymentsOn}
+                    onClick={() => void payAd()}
+                  >
+                    <I.Bag size={17} /> {adBusy ? "Opening payment..." : `Pay $${chosenPrice} and promote`}
+                  </button>
+                  <p className="fine">Payment goes to Stripe. The promotion starts only after payment succeeds.</p>
+                  {!props.paymentsOn && (
+                    <p className="form-error">Payment is not connected on this site yet.</p>
+                  )}
+                  {adMsg && <p className="form-error">{adMsg}</p>}
+                </>
+              )}
+            </div>
+          )}
 
           <SalesChart values={p.sales} />
 
@@ -1369,6 +1933,9 @@ function ProductSheet(props: {
 
           <button className="primary-btn" onClick={props.onAdd}>
             <I.Bag size={18} /> Add to cart
+          </button>
+          <button className="soft-btn wide" onClick={props.onShare}>
+            <I.Share size={16} /> Share this product
           </button>
           <button
             className="soft-btn wide"
@@ -1780,7 +2347,7 @@ function GlobalSearch(props: {
             {liveHits.map((s) => (
               <button className="result-row" key={s.id} onClick={() => props.onLive(s)}>
                 <span className="result-thumb">
-                  <img src={s.image} alt="" />
+                  <img src={s.image} alt="" loading="lazy" decoding="async" />
                 </span>
                 <span className="result-text">
                   <b>{s.title}</b>
@@ -1837,7 +2404,7 @@ function CartSheet(props: {
               <I.Check size={26} />
             </span>
             <h3>Order placed</h3>
-            <p>This is a demo order. No money moved.</p>
+            <p>Your order is saved. Payment is not connected yet.</p>
             <button className="primary-btn" onClick={props.onClose}>
               Done
             </button>
@@ -1876,9 +2443,9 @@ function CartSheet(props: {
             </div>
             <div className="cart-foot">
               <button className="primary-btn" onClick={place}>
-                <I.Check size={18} /> Place demo order
+                <I.Check size={18} /> Place order
               </button>
-              <p className="fine center">Demo checkout. No payment is taken.</p>
+              <p className="fine center">Rubixel takes a 5% fee from each sale. No payment is taken yet. Orders are saved to your account.</p>
             </div>
           </>
         )}
@@ -1893,6 +2460,12 @@ function ShopSheet(props: {
   saved: Record<string, boolean>;
   views: Record<string, number>;
   orders: Order[];
+  promotions: ActiveAd[];
+  plan: SellerPlan;
+  planExpiresAt?: number;
+  tagline: string;
+  onTagline: (value: string) => void;
+  onPlans: () => void;
   onClose: () => void;
   onAdd: () => void;
   onEdit: (p: Product) => void;
@@ -1905,6 +2478,13 @@ function ShopSheet(props: {
       (n, o) => n + o.lines.filter((l) => l.id === id).reduce((s, l) => s + l.qty, 0),
       0
     );
+  const revenue = (id: string) =>
+    props.orders.reduce(
+      (n, o) => n + o.lines.filter((l) => l.id === id).reduce((s, l) => s + l.price * l.qty, 0),
+      0
+    );
+  const gross = props.products.reduce((sum, p) => sum + revenue(p.id), 0);
+  const split = feeOn(gross);
 
   return (
     <div className="sheet-wrap" onClick={props.onClose}>
@@ -1912,13 +2492,68 @@ function ShopSheet(props: {
         <div className="sheet-handle" />
         <div className="sub-head">
           <div>
-            <h2>Your shop</h2>
-            <p>{props.products.length} products · demo stats</p>
+            <h2>
+              Your shop {props.plan.verifiedBadge && <span className="verified-pill">✓ Verified</span>}
+            </h2>
+            <p>
+              {props.products.length} of {props.plan.listings} listings · {props.plan.name} plan
+            </p>
           </div>
           <button className="icon-btn" onClick={props.onClose} aria-label="Close shop">
             <I.Close size={20} />
           </button>
         </div>
+
+        <div className="shop-plan">
+          <div>
+            <b>{props.plan.name} plan</b>
+            <small>
+              {props.planExpiresAt
+                ? `Paid until ${new Date(props.planExpiresAt).toLocaleDateString()}`
+                : `Free plan · up to ${props.plan.listings} listings`}
+            </small>
+          </div>
+          <button className="mini-btn" onClick={props.onPlans}>
+            {props.plan.id === "free" ? "Upgrade" : "Change plan"}
+          </button>
+        </div>
+
+        {props.plan.storeCustomization && (
+          <label className="field shop-tagline">
+            <span>Shop tagline</span>
+            <input
+              value={props.tagline}
+              maxLength={80}
+              onChange={(e) => props.onTagline(e.target.value)}
+              placeholder="Handmade bags, made to last"
+            />
+          </label>
+        )}
+
+        {props.plan.analytics === "advanced" ? (
+          <div className="sales-card shop-analytics">
+            <div className="sales-head">
+              <span>Advanced sales analytics</span>
+              <b>${gross.toFixed(2)}</b>
+            </div>
+            <div className="analytics-row">
+              <span>Gross sales</span>
+              <b>${gross.toFixed(2)}</b>
+            </div>
+            <div className="analytics-row">
+              <span>Platform fee ({Math.round(COMMISSION_RATE * 100)}%)</span>
+              <b>-${split.fee.toFixed(2)}</b>
+            </div>
+            <div className="analytics-row net">
+              <span>Your payout</span>
+              <b>${split.payout.toFixed(2)}</b>
+            </div>
+          </div>
+        ) : (
+          <p className="shop-upsell">
+            Advanced sales analytics, store customization and the verified badge come with Starter and up.
+          </p>
+        )}
 
         <div className="shop-list">
           {props.products.length === 0 ? (
@@ -1927,7 +2562,9 @@ function ShopSheet(props: {
               <p>No products yet. Post your first one.</p>
             </div>
           ) : (
-            props.products.map((p) => (
+            props.products.map((p) => {
+              const ad = props.promotions.find((a) => a.productId === p.id);
+              return (
               <div className="shop-item" key={p.id}>
                 <button className="shop-main" onClick={() => props.onOpen(p)}>
                   <span className="shop-thumb" style={{ background: p.tint }}>
@@ -1938,10 +2575,19 @@ function ShopSheet(props: {
                     <small>${p.price} · {p.category}</small>
                     <span className="shop-stats">
                       {props.saved[p.id] ? 1 : 0} saves · {props.views[p.id] ?? 0} opens · {sold(p.id)} sold
+                      {props.plan.analytics === "advanced" && ` · $${revenue(p.id).toFixed(2)} sales`}
                     </span>
+                    {ad && (
+                      <span className="shop-ad">
+                        Promotion live until {new Date(ad.expiresAt).toLocaleDateString()}
+                      </span>
+                    )}
                   </span>
                 </button>
                 <div className="shop-actions">
+                  <button className="mini-btn" onClick={() => props.onOpen(p)}>
+                    {ad ? "Ad live" : "Promote"}
+                  </button>
                   <button className="mini-btn" onClick={() => props.onEdit(p)}>
                     Edit
                   </button>
@@ -1962,7 +2608,8 @@ function ShopSheet(props: {
                   )}
                 </div>
               </div>
-            ))
+              );
+            })
           )}
         </div>
 
@@ -1970,9 +2617,211 @@ function ShopSheet(props: {
           <button className="primary-btn" onClick={props.onAdd}>
             <I.Plus size={18} /> Add product
           </button>
-          <p className="fine center">Stats are local demo numbers.</p>
+          <p className="fine center">Rubixel keeps 5% of each sale. Stats are demo numbers.</p>
+          <p className="fine center">Open a product to buy a paid promotion. Paid promotions show first in Market.</p>
         </div>
         <div className="page-pad" />
+      </div>
+    </div>
+  );
+}
+
+function BrandAdsSheet(props: {
+  paymentsOn: boolean;
+  onBuy: (brand: string, text: string, planId: string) => Promise<string | null>;
+  onClose: () => void;
+}) {
+  const [planId, setPlanId] = useState(brandPlans[0].id);
+  const [brand, setBrand] = useState("");
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const plan = brandPlans.find((b) => b.id === planId) ?? brandPlans[0];
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    if (busy || !props.paymentsOn) return;
+    if (brand.trim().length < 2) {
+      setError("Enter a brand name.");
+      return;
+    }
+    if (text.trim().length < 2) {
+      setError("Enter a short line about your offer.");
+      return;
+    }
+    setError("");
+    setBusy(true);
+    const message = await props.onBuy(brand.trim(), text.trim(), plan.id);
+    if (message) {
+      setError(message);
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="sheet-wrap" onClick={props.onClose}>
+      <form className="sheet post-sheet" onClick={(e) => e.stopPropagation()} onSubmit={submit}>
+        <div className="sheet-handle" />
+        <div className="post-head">
+          <div>
+            <h2>Advertise in Market</h2>
+            <p>Put your brand in front of buyers. Only paid ads can use these spots.</p>
+          </div>
+          <button type="button" className="icon-btn" onClick={props.onClose} aria-label="Close">
+            <I.Close size={20} />
+          </button>
+        </div>
+
+        <div className="post-body">
+          <div className="field">
+            <span>Choose a brand ad</span>
+            <div className="brand-plans" role="radiogroup" aria-label="Brand ad plan">
+              {brandPlans.map((b) => (
+                <button
+                  type="button"
+                  key={b.id}
+                  role="radio"
+                  aria-checked={b.id === plan.id}
+                  className={`brand-plan ${b.id === plan.id ? "on" : ""}`}
+                  onClick={() => setPlanId(b.id)}
+                >
+                  <span>
+                    <b>{b.name}</b>
+                    <small>{b.days} days</small>
+                  </span>
+                  <strong>${b.price}</strong>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <label className="field">
+            <span>Brand name</span>
+            <input
+              value={brand}
+              maxLength={60}
+              onChange={(e) => {
+                setBrand(e.target.value);
+                setError("");
+              }}
+              placeholder="Northwind Coffee"
+            />
+          </label>
+
+          <label className="field">
+            <span>Short message</span>
+            <input
+              value={text}
+              maxLength={140}
+              onChange={(e) => {
+                setText(e.target.value);
+                setError("");
+              }}
+              placeholder="Fresh roast for small shops. Free delivery this week."
+            />
+          </label>
+
+          {error && <p className="form-error">{error}</p>}
+
+          <button type="submit" className="primary-btn" disabled={busy || !props.paymentsOn}>
+            <I.Bag size={18} /> {busy ? "Opening payment..." : `Pay $${plan.price} for ${plan.days} days`}
+          </button>
+          <p className="fine">Payment goes to Stripe. The ad starts only after payment succeeds.</p>
+          {!props.paymentsOn && <p className="form-error">Payment is not connected on this site yet.</p>}
+        </div>
+      </form>
+    </div>
+  );
+}
+
+function PlansSheet(props: {
+  current: SellerPlan;
+  expiresAt?: number;
+  paymentsOn: boolean;
+  onBuy: (planId: string) => Promise<string | null>;
+  onClose: () => void;
+}) {
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [error, setError] = useState("");
+
+  async function buy(planId: string) {
+    if (busyId || !props.paymentsOn) return;
+    setBusyId(planId);
+    setError("");
+    const message = await props.onBuy(planId);
+    if (message) {
+      setError(message);
+      setBusyId(null);
+    }
+  }
+
+  return (
+    <div className="sheet-wrap" onClick={props.onClose}>
+      <div
+        className="sheet post-sheet"
+        role="dialog"
+        aria-label="Seller plans"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="sheet-handle" />
+        <div className="post-head">
+          <div>
+            <h2>Seller plans</h2>
+            <p>Each paid plan is billed every month through Stripe.</p>
+          </div>
+          <button type="button" className="icon-btn" onClick={props.onClose} aria-label="Close">
+            <I.Close size={20} />
+          </button>
+        </div>
+
+        <div className="post-body">
+          {props.expiresAt && (
+            <p className="fine">
+              Your current plan is paid until {new Date(props.expiresAt).toLocaleDateString()}.
+            </p>
+          )}
+          <div className="plan-list">
+            {sellerPlans.map((p) => {
+              const isCurrent = p.id === props.current.id;
+              return (
+                <div key={p.id} className={`plan-card ${isCurrent ? "on" : ""}`}>
+                  <div className="plan-top">
+                    <b>{p.name}</b>
+                    <span>
+                      ${p.price} <small>/ month</small>
+                    </span>
+                  </div>
+                  <ul className="plan-perks">
+                    {p.perks.map((perk) => (
+                      <li key={perk}>
+                        <I.Check size={13} /> {perk}
+                      </li>
+                    ))}
+                  </ul>
+                  {isCurrent ? (
+                    <button type="button" className="soft-btn wide" disabled>
+                      Current plan
+                    </button>
+                  ) : p.price === 0 ? (
+                    <p className="fine">The Free plan is the default. Paid plans end on their own date.</p>
+                  ) : (
+                    <button
+                      type="button"
+                      className="primary-btn"
+                      disabled={!!busyId || !props.paymentsOn}
+                      onClick={() => void buy(p.id)}
+                    >
+                      {busyId === p.id ? "Opening payment..." : `Choose ${p.name} · $${p.price}/month`}
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          {error && <p className="form-error">{error}</p>}
+          {!props.paymentsOn && <p className="form-error">Payment is not connected on this site yet.</p>}
+          <p className="fine">Ads bought separately show first in Market. A plan can give you a discount on them.</p>
+        </div>
       </div>
     </div>
   );

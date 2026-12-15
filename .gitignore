@@ -6,3 +6,5 @@ dist/
 /*.png
 .env
 .env.*
+.dev.vars
+.dev.vars.*
